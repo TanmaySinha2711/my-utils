@@ -74,7 +74,11 @@ public sealed class ManagedQueue<T> : IAsyncDisposable
     public long TotalDropped => Interlocked.Read(ref _totalDropped);
 
     /// <summary>
-    /// Enqueues a message. If the queue is full, the oldest message is dropped.
+    /// Enqueues a message. If the queue is full, this method employs a "drop oldest" strategy
+    /// by removing the oldest item to make space for the new one.
+    /// Note: In high-contention scenarios, there is a small chance that an item other than the absolute oldest
+    /// could be dropped if multiple producers are enqueueing simultaneously. However, an item will always be dropped
+    /// to maintain the maximum size limit.
     /// </summary>
     /// <param name="message">The message to enqueue.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
@@ -127,6 +131,63 @@ public sealed class ManagedQueue<T> : IAsyncDisposable
             }
             yield return lease;
         }
+    }
+
+    /// <summary>
+    /// Dequeues a batch of messages from the queue. This method waits for the specified `batchSize` to be met
+    /// or for the `maxWaitTime` to expire, whichever comes first.
+    /// </summary>
+    /// <param name="batchSize">The desired number of messages in the batch.</param>
+    /// <param name="maxWaitTime">The maximum time to wait for the batch to be filled.</param>
+    /// <param name="cancellationToken">A cancellation token to signal the end of consumption.</param>
+    /// <returns>A list of message leases. The list may be smaller than `batchSize` if the wait time expires.</returns>
+    public async Task<List<MessageLease<T>>> DequeueBatchAsync(int batchSize, TimeSpan maxWaitTime, CancellationToken cancellationToken = default)
+    {
+        if (batchSize <= 0)
+            throw new ArgumentOutOfRangeException(nameof(batchSize), "Batch size must be greater than zero.");
+
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token, cancellationToken);
+        var batch = new List<MessageLease<T>>(batchSize);
+
+        try
+        {
+            using var waitTimeoutCts = new CancellationTokenSource(maxWaitTime);
+            using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(linkedCts.Token, waitTimeoutCts.Token);
+
+            while (batch.Count < batchSize)
+            {
+                await _prefetchSemaphore.WaitAsync(combinedCts.Token).ConfigureAwait(false);
+
+                (T, Guid, int) item;
+                try
+                {
+                    item = await _channel.Reader.ReadAsync(combinedCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    _prefetchSemaphore.Release();
+                    break; // Exit if the wait is cancelled by any token (shutdown, user cancellation, or timeout).
+                }
+
+                var deliveryTag = Guid.NewGuid();
+                var lease = new MessageLease<T>(this, item, deliveryTag, _options.LeaseTimeout);
+
+                if (!_inProgress.TryAdd(deliveryTag, item))
+                {
+                    _prefetchSemaphore.Release();
+                    await RequeueAsync(item);
+                    continue;
+                }
+                batch.Add(lease);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // This is expected if the wait times out or is cancelled by the user.
+            // Return the partially filled batch.
+        }
+
+        return batch;
     }
 
     internal void Ack(Guid deliveryTag)

@@ -237,4 +237,57 @@ public class ManagedQueueTests
         Assert.That(queue.Count, Is.EqualTo(0));
         Assert.That(queue.InProgressCount, Is.EqualTo(0));
     }
+
+    [Test]
+    public async Task DequeueBatchAsync_FillsBatch()
+    {
+        // Arrange
+        var options = new QueueOptions { MaxSize = 20, PrefetchCount = 10 };
+        await using var queue = new ManagedQueue<int>(options);
+        for (var i = 0; i < 10; i++)
+        {
+            await queue.EnqueueAsync(i);
+        }
+
+        // Act
+        var batch = await queue.DequeueBatchAsync(5, TimeSpan.FromSeconds(2));
+
+        // Assert
+        Assert.That(batch, Has.Count.EqualTo(5));
+        Assert.That(queue.InProgressCount, Is.EqualTo(5));
+        Assert.That(queue.Count, Is.EqualTo(5));
+
+        // Cleanup
+        foreach (var lease in batch)
+        {
+            lease.Ack();
+        }
+        Assert.That(queue.InProgressCount, Is.EqualTo(0));
+        Assert.That(queue.TotalAcknowledged, Is.EqualTo(5));
+    }
+
+    [Test]
+    public async Task DequeueBatchAsync_ReturnsPartialBatch_OnTimeout()
+    {
+        // Arrange
+        var options = new QueueOptions { MaxSize = 20, PrefetchCount = 10 };
+        await using var queue = new ManagedQueue<int>(options);
+        await queue.EnqueueAsync(1);
+        await queue.EnqueueAsync(2);
+
+        // Act
+        // Request a batch of 5 but only 2 are available, so it should wait and then return the partial batch.
+        var batch = await queue.DequeueBatchAsync(5, TimeSpan.FromMilliseconds(100));
+
+        // Assert
+        Assert.That(batch, Has.Count.EqualTo(2));
+        Assert.That(queue.InProgressCount, Is.EqualTo(2));
+
+        // Cleanup
+        foreach (var lease in batch)
+        {
+            lease.Ack();
+        }
+    }
 }
+

@@ -21,24 +21,18 @@ public sealed class MessageLease<T> : IAsyncDisposable
         if (leaseTimeout.HasValue)
         {
             _ttlCts = new CancellationTokenSource();
-            Task.Run(async () =>
+            _ttlCts.CancelAfter(leaseTimeout.Value);
+            _ttlCts.Token.Register(() =>
             {
-                try
+                // If the lease is still pending (0), attempt to mark it as completed (1).
+                if (Interlocked.CompareExchange(ref _completed, 1, 0) == 0)
                 {
-                    await Task.Delay(leaseTimeout.Value, _ttlCts.Token);
-                    if (Interlocked.CompareExchange(ref _completed, 1, 0) == 0)
-                    {
-                        // Timer won the race, expire the lease and take responsibility for cleanup
-                        _queue.ExpireLease(_deliveryTag);
-                        _ttlCts.Dispose();
-                    }
-                    // If we're here, Ack/Nack/Dispose won the race. They are responsible for cleanup.
+                    // This thread won the race, so it's responsible for expiring the lease.
+                    _queue.ExpireLease(_deliveryTag);
+                    _ttlCts.Dispose();
                 }
-                catch (OperationCanceledException)
-                {
-                    // This is the normal path when Ack/Nack/Dispose cancel the timer.
-                    // The one who cancelled is responsible for cleanup.
-                }
+                // If another thread (Ack, Nack, Dispose) completed it first, do nothing.
+                // The other thread is responsible for cleanup.
             });
         }
     }
