@@ -10,6 +10,10 @@
 *.userosscache
 *.sln.docstates
 
+# opencode
+.opencode/*
+opencode.json
+
 # User-specific files (MonoDevelop/Xamarin Studio)
 *.userprefs
 
